@@ -2,7 +2,7 @@
 
 This page is a development log for **Open Knowledge Search**: why each piece exists, what was built in each phase, and the decisions that shaped the codebase.
 
-The work so far covers **Phases 0–5** — from an empty repo to hybrid retrieval, neural reranking, query understanding, and a first knowledge graph. Phases 6–8 (RAG, evaluation, production hardening) are outlined at the end.
+The work so far covers **Phases 0–6** — from an empty repo to hybrid retrieval, a BGE reranker, query understanding, a knowledge graph, and a Gemini RAG pipeline that answers with citations. Phases 7–8 (evaluation, production hardening) are outlined at the end.
 
 ---
 
@@ -17,6 +17,9 @@ The work so far covers **Phases 0–5** — from an empty repo to hybrid retriev
 - [Phase 3 — Neural reranking](#phase-3--neural-reranking)
 - [Phase 4 — Query understanding](#phase-4--query-understanding)
 - [Phase 5 — Knowledge graph](#phase-5--knowledge-graph)
+- [Phase 6 — RAG with Gemini and BGE](#phase-6--rag-with-gemini-and-bge)
+- [Code review — bugs that showed up](#code-review--bugs-that-showed-up)
+- [Unit tests](#unit-tests)
 - [What's next](#whats-next)
 - [Lessons and pitfalls](#lessons-and-pitfalls)
 
@@ -32,7 +35,7 @@ The work so far covers **Phases 0–5** — from an empty repo to hybrid retriev
 | **3** | Hybrid retrieval (RRF) + cross-encoder reranking | Done |
 | **4** | Query understanding — intent classification and entity extraction | Done |
 | **5** | Knowledge graph — entity/relation extraction and graph traversal | Done |
-| **6** | RAG pipeline — context builder, LLM answers, citations | Planned |
+| **6** | RAG pipeline — Gemini embeddings, BGE reranker, Gemini answers + citations | Done |
 | **7** | Answer verification, evaluation framework, monitoring | Planned |
 | **8** | Production hardening — caching, failure handling, CI/CD, benchmarks | Planned |
 
@@ -45,11 +48,13 @@ flowchart LR
     F --> G[Hybrid search]
     C --> G
     G --> H[RRF fusion]
-    H --> I[Cross-encoder rerank]
+    H --> I[BGE rerank]
     D --> J[Graph traversal]
     F --> J
-    I --> K[Results]
+    I --> K[Context builder]
     J --> K
+    K --> L[Gemini]
+    L --> M[Answer + citations]
 ```
 
 ---
@@ -66,8 +71,9 @@ Chosen for a local, portfolio-scale system that still looks like production arch
 | Cache | Redis 7 | Reserved for later caching |
 | ORM | SQLAlchemy + psycopg2 | Models map cleanly onto Postgres types |
 | Settings | Pydantic v2 / pydantic-settings | Typed config from `.env` |
-| Embeddings | `sentence-transformers` (`all-MiniLM-L6-v2`) | 384-dim, runs locally, ~90 MB |
-| Reranking | Cross-encoder `ms-marco-MiniLM-L-6-v2` | Better ranking than bi-encoders |
+| Embeddings | Gemini `gemini-embedding-001` (768-d) | Replaced local MiniLM; better quality, API-backed |
+| Reranking | `BAAI/bge-reranker-v2-m3` | Stronger multilingual cross-encoder than MiniLM |
+| Generation | Gemini `gemini-3.5-flash` | Fast RAG answers with citations |
 | NLP | spaCy `en_core_web_sm` | Entities, noun chunks, dependency parse |
 | Graph | NetworkX (in-memory) + Postgres tables | Persist first, traverse later |
 
@@ -858,25 +864,508 @@ A `/graph/entity/{name}` endpoint exposes neighbours for inspection. Multi-hop B
 
 ---
 
+## Phase 6 — RAG with Gemini and BGE
+
+**Goal:** turn retrieved chunks into an **answer with citations**. Swap the local MiniLM embedder for Gemini embeddings, swap the MiniLM reranker for BGE, and call Gemini Flash to generate grounded answers.
+
+This is also the first phase that needs a **secret**: `GEMINI_API_KEY` from [Google AI Studio](https://aistudio.google.com/), loaded from `.env`.
+
+### Model swap
+
+| Role | Phase 3 | Phase 6 |
+|------|---------|---------|
+| Embeddings | `all-MiniLM-L6-v2` (384-d, local) | `gemini-embedding-001` (768-d, API) |
+| Reranker | `cross-encoder/ms-marco-MiniLM-L-6-v2` | `BAAI/bge-reranker-v2-m3` |
+| Generator | — | `gemini-3.5-flash` |
+
+`gemini-embedding-001` defaults to 3072 dimensions and supports Matryoshka truncation. We request **768** so the pgvector column stays small without a large quality drop. The older `models/embedding-001` (natively 768-d) and `gemini-1.5-flash` are retired; those IDs showed up in early drafts and were corrected (see [code review](#code-review--bugs-that-showed-up)).
+
+Changing vector width is a breaking schema change: drop tables, recreate, re-ingest. Sample data is still cheap enough that we have not introduced Alembic.
+
+### Dependencies
+
+```txt
+sqlalchemy
+fastapi
+uvicorn
+pydantic
+pgvector
+sentence_transformers
+python-dotenv
+psycopg2-binary
+spacy
+google-generativeai
+transformers
+pytest
+pytest-mock
+```
+
+`sentence_transformers` still loads the BGE cross-encoder; `transformers` comes along for the ride. `psycopg2` and `psycopg2-binary` should not both be pinned — binary is enough locally.
+
+### Embedding column: 384 → 768
+
+```python
+# storage/models.py
+class Chunk(Base):
+    # ...
+    embedding = Column(Vector(768))
+```
+
+```bash
+python scripts/init_db.py   # drop + create after the column change
+python run_ingestion.py data/
+```
+
+### Gemini embeddings
+
+A dedicated module so ingestion and query-time search share one client:
+
+```python
+# ingestion/embeddings.py
+import os
+from typing import List
+
+import google.generativeai as genai
+
+genai.configure(api_key=os.getenv("GEMINI_API_KEY"))
+
+EMBED_MODEL = "models/gemini-embedding-001"
+EMBED_DIM = 768
+
+
+def get_embedding(text: str, task_type: str = "retrieval_document") -> List[float]:
+    result = genai.embed_content(
+        model=EMBED_MODEL,
+        content=text,
+        task_type=task_type,
+        output_dimensionality=EMBED_DIM,
+    )
+    return result["embedding"]
+```
+
+- Documents use `task_type="retrieval_document"`.
+- Queries use `task_type="retrieval_query"` so the two sides of the bi-encoder actually match.
+
+Ingestion no longer imports `SentenceTransformer`. Inside the chunk loop:
+
+```python
+from ingestion.embeddings import get_embedding
+
+embedding_vector = get_embedding(chunk_text, task_type="retrieval_document")
+```
+
+Vector search uses the same helper:
+
+```python
+query_vec = get_embedding(query, task_type="retrieval_query")
+```
+
+pgvector's `<=>` operator is unchanged; only the dimension and the string binding of the vector changed (see bug 2 below).
+
+### BGE reranker
+
+The `rerank()` function is untouched. Only the model id changes, still lazy-loaded:
+
+```python
+# retrieval/reranking.py
+from sentence_transformers import CrossEncoder
+
+_reranker = None
+
+
+def get_reranker():
+    global _reranker
+    if _reranker is None:
+        _reranker = CrossEncoder("BAAI/bge-reranker-v2-m3")
+    return _reranker
+```
+
+First download is larger than MiniLM. CPU inference on ~50 fused candidates is still acceptable.
+
+### LLM provider
+
+```python
+# generation/llm.py
+import os
+from typing import Dict, List
+
+import google.generativeai as genai
+
+genai.configure(api_key=os.getenv("GEMINI_API_KEY"))
+
+MODEL_NAME = "gemini-3.5-flash"
+
+
+def generate_answer(query: str, context: str, citations: List[Dict]) -> str:
+    model = genai.GenerativeModel(MODEL_NAME)
+    prompt = f"""
+You are a knowledgeable assistant. Answer the question based solely on the provided context.
+If the context doesn't contain the answer, say "I don't have enough information."
+
+Context:
+{context}
+
+Question: {query}
+
+Provide a concise answer and list your sources (citations) at the end.
+"""
+    response = model.generate_content(prompt)
+    return response.text
+```
+
+The prompt is deliberately strict: **no answer outside the retrieved context**. Citations are currently the raw retrieved chunks; parsing `[1]`-style markers out of the model text is a later refinement.
+
+### Context builder and RAG pipeline
+
+```python
+# generation/rag.py
+from typing import Dict, List
+
+from generation.llm import generate_answer
+from retrieval.search import hybrid_search
+
+
+def build_context(results: List[Dict], max_tokens: int = 3000) -> str:
+    """Concatenate numbered chunks. Token capping is still a stub (see bug 5)."""
+    parts = []
+    for i, res in enumerate(results, start=1):
+        parts.append(f"[{i}] {res['content']}")
+    return "\n\n".join(parts)
+
+
+def answer_query(query: str, limit: int = 5) -> Dict:
+    results = hybrid_search(query, limit=limit)
+    context = build_context(results)
+    answer = generate_answer(query, context, results)
+    return {
+        "query": query,
+        "answer": answer,
+        "citations": results,
+    }
+```
+
+`/answer` takes a JSON body, not query-string parameters:
+
+```python
+# api/main.py
+from pydantic import BaseModel
+
+from generation.rag import answer_query
+
+
+class AnswerRequest(BaseModel):
+    query: str
+    limit: int = 5
+
+
+@app.post("/answer")
+def answer(req: AnswerRequest):
+    return answer_query(req.query, req.limit)
+```
+
+```bash
+curl -X POST http://localhost:8000/answer \
+  -H "Content-Type: application/json" \
+  -d '{"query": "How does PostgreSQL implement MVCC?", "limit": 5}'
+```
+
+### How we ran it
+
+1. Add `google-generativeai` (and `pytest` / `pytest-mock`) to `requirements.txt`, reinstall.
+2. Put `GEMINI_API_KEY=...` in `.env` (never commit it).
+3. Change `Vector(384)` → `Vector(768)`, drop and recreate tables.
+4. Point ingestion and vector search at `get_embedding`.
+5. Point the reranker at BGE.
+6. Add `generation/llm.py`, `generation/rag.py`, and `POST /answer`.
+7. Re-ingest `data/`.
+8. Hit `/answer` with a real query.
+
+### Decisions in this phase
+
+- **API embeddings over local MiniLM.** Quality jump is worth the key and the latency; the old model stays in git history if we need an offline mode.
+- **768-d, not 3072.** Plenty for this corpus; keeps the `vector` column and indexes smaller.
+- **Same embedder for ingest and query**, with the matching `task_type`. Mixing MiniLM rows with Gemini rows would silently break cosine search.
+- **BGE v2-m3 over MiniLM reranker.** Multilingual, stronger on MS MARCO-style pairs; the `rerank()` contract did not change.
+- **Flash, not Pro.** RAG answers are short and grounded; latency and cost matter more than extra reasoning.
+- **Refuse when the context is empty.** The prompt tells the model to say it does not know rather than hallucinate.
+
+---
+
+## Code review — bugs that showed up
+
+The first RAG wiring compiled and still did the wrong thing. These are the defects we actually hit, and the fixes that landed.
+
+### 1. `generation/context_builder.py` — empty tiktoken model
+
+`tiktoken.encoding_for_model("")` is invalid. The file was unused: `build_context` already lives in `rag.py`. **Deleted** `context_builder.py`. Token accounting, if we need it, belongs next to `build_context`.
+
+### 2. Vector search bound a Python list, not a vector
+
+`query_vec_str` was computed and then ignored. `execute(..., {"query_vec": query_vec})` sent a Python list; Postgres wants a vector literal such as `'[0.1,0.2,...]'`.
+
+```python
+def vector_search(query: str, limit: int = 10):
+    db = SessionLocal()
+    try:
+        query_vec = get_embedding(query, task_type="retrieval_query")
+        query_vec_str = "[" + ",".join(str(x) for x in query_vec) + "]"
+        stmt = text("""
+            SELECT id, content, document_id,
+                   1 - (embedding <=> CAST(:query_vec AS vector)) AS similarity
+            FROM document_chunks
+            ORDER BY embedding <=> CAST(:query_vec AS vector)
+            LIMIT :limit
+        """)
+        rows = db.execute(
+            stmt, {"query_vec": query_vec_str, "limit": limit}
+        ).fetchall()
+        return [
+            {"id": r[0], "content": r[1], "doc_id": r[2], "score": r[3]}
+            for r in rows
+        ]
+    finally:
+        db.close()
+```
+
+### 3. Ingestion — name shadowing and a missing flush
+
+Two bugs in the same loop:
+
+- The loop variable `chunk` (a `str`) was overwritten by `chunk = Chunk(...)`. `extract_entities_and_relations(chunk)` then received an ORM object, not text.
+- `source_chunk_id=chunk.id` ran **before** `flush()`, so the FK was `None`.
+
+```python
+for pos, chunk_text in enumerate(chunks):
+    embedding_vector = get_embedding(chunk_text)
+    tsv = func.to_tsvector("english", chunk_text)
+    chunk_obj = Chunk(
+        document_id=doc.id,
+        content=chunk_text,
+        position=pos,
+        embedding=embedding_vector,
+        tsv=tsv,
+    )
+    db.add(chunk_obj)
+    db.flush()  # chunk_obj.id is now assigned
+
+    entities_list, relations_list = extract_entities_and_relations(chunk_text)
+
+    for ent in entities_list:
+        existing = db.query(Entity).filter(Entity.name == ent["name"]).first()
+        if existing is None:
+            existing = Entity(name=ent["name"], type=ent["type"])
+            db.add(existing)
+            db.flush()
+
+    for rel in relations_list:
+        src = db.query(Entity).filter(Entity.name == rel["source"]).first()
+        tgt = db.query(Entity).filter(Entity.name == rel["target"]).first()
+        if src and tgt:
+            db.add(
+                Relationship(
+                    source_id=src.id,
+                    target_id=tgt.id,
+                    relation_type=rel["relation"],
+                    source_chunk_id=chunk_obj.id,
+                )
+            )
+```
+
+Flush-per-chunk is slower than a bulk insert. Fine until the corpus grows.
+
+### 4. `POST /answer` used query parameters
+
+`@app.post("/answer")` with `query: str = Query(...)` works but is the wrong shape for a POST. Switched to a Pydantic body (`AnswerRequest`) as shown above.
+
+### 5. `build_context` ignored `max_tokens`
+
+The argument existed and did nothing, so a large `limit` can blow Gemini's context window. Left as a known stub: either count with `tiktoken` (`cl100k_base` is a reasonable proxy) or truncate on character budget. Not blocking for five short chunks.
+
+### 6. Smaller defects
+
+| Location | Bug | Fix |
+|----------|-----|-----|
+| `Relationship.custom_metadata` | `default=True` (a boolean) | `default=dict` |
+| `generation/llm.py` | `gemini-2.5-flash` / `gemini-1.5-flash` (retired or wrong id) | `gemini-3.5-flash` |
+| Embeddings | `models/embedding-001` (retired Oct 2025) | `models/gemini-embedding-001` at 768-d |
+| Secrets | no `.env` | `GEMINI_API_KEY` via python-dotenv; `.env` stays gitignored |
+
+---
+
+## Unit tests
+
+External services (Postgres, Gemini, BGE weights, spaCy) are mocked where a unit test should not pay for them. Install:
+
+```bash
+pip install pytest pytest-mock
+pytest
+```
+
+### `tests/test_ingestion.py`
+
+```python
+from ingestion.pipeline import chunk_text
+
+
+def test_chunk_text():
+    text = " ".join(["word"] * 1000)
+    chunks = chunk_text(text, chunk_size=100, overlap=10)
+    assert len(chunks) > 1
+    assert chunks[1].startswith("word")
+```
+
+### `tests/test_embeddings.py`
+
+```python
+from unittest.mock import MagicMock, patch
+
+from ingestion.embeddings import get_embedding
+
+
+@patch("ingestion.embeddings.genai")
+def test_get_embedding(mock_genai):
+    mock_genai.embed_content.return_value = {"embedding": [0.1] * 768}
+    emb = get_embedding("test")
+    assert isinstance(emb, list)
+    assert len(emb) == 768
+```
+
+### `tests/test_retrieval.py`
+
+```python
+from retrieval.search import reciprocal_rank_fusion
+
+
+def test_rrf():
+    results1 = [{"id": "a", "score": 0.9}, {"id": "b", "score": 0.8}]
+    results2 = [{"id": "b", "score": 0.9}, {"id": "c", "score": 0.7}]
+    fused = reciprocal_rank_fusion([results1, results2], k=60)
+    assert [item["id"] for item in fused] == ["b", "a", "c"]
+    assert "fusion_score" in fused[0]
+```
+
+`"b"` appears in both lists, so RRF ranks it first.
+
+### `tests/test_reranking.py`
+
+```python
+from unittest.mock import MagicMock, patch
+
+from retrieval.reranking import rerank
+
+
+@patch("retrieval.reranking.get_reranker")
+def test_rerank(mock_get_reranker):
+    mock_model = MagicMock()
+    mock_model.predict.return_value = [0.9, 0.3, 0.7]
+    mock_get_reranker.return_value = mock_model
+
+    candidates = [
+        {"id": "1", "content": "foo"},
+        {"id": "2", "content": "bar"},
+        {"id": "3", "content": "baz"},
+    ]
+    result = rerank("query", candidates, top_k=2)
+    assert len(result) == 2
+    assert result[0]["id"] == "1"
+    assert "rerank_score" in result[0]
+```
+
+### `tests/test_query.py`
+
+```python
+from query.understanding import classify_intent, extract_entities
+
+
+def test_classify_intent():
+    assert classify_intent("difference between A and B") == "comparison"
+    assert classify_intent("what is X?") == "definition"
+    assert classify_intent("why does X fail?") == "troubleshooting"
+    assert classify_intent("how does X work?") == "factual"
+    assert classify_intent("tell me about X") == "exploration"
+
+
+def test_extract_entities():
+    entities = extract_entities("Apple is a company in California.")
+    assert len(entities) > 0
+```
+
+spaCy labels are not asserted — they drift with model versions. Presence is enough for a unit test; CI needs `en_core_web_sm` installed.
+
+### `tests/test_graph.py`
+
+```python
+from knowledge_graph.extraction import extract_entities_and_relations
+
+
+def test_extract_entities_and_relations():
+    text = "PostgreSQL implements MVCC."
+    entities, relations = extract_entities_and_relations(text)
+    names = [e["name"] for e in entities]
+    assert "PostgreSQL" in names
+    assert len(relations) > 0
+    rel = relations[0]
+    assert rel["source"] == "PostgreSQL"
+    assert rel["relation"] == "implement"  # spaCy lemma
+    assert rel["target"] == "MVCC"
+```
+
+### `tests/test_rag.py`
+
+```python
+from generation.rag import build_context
+
+
+def test_build_context():
+    results = [
+        {"content": "First chunk."},
+        {"content": "Second chunk."},
+    ]
+    context = build_context(results)
+    assert "[1] First chunk." in context
+    assert "[2] Second chunk." in context
+```
+
+### `tests/test_llm.py`
+
+```python
+from unittest.mock import MagicMock, patch
+
+from generation.llm import generate_answer
+
+
+@patch("generation.llm.genai.GenerativeModel")
+def test_generate_answer(mock_model_cls):
+    mock_model_cls.return_value.generate_content.return_value = MagicMock(
+        text="Mocked answer."
+    )
+    assert generate_answer("query", "context", []) == "Mocked answer."
+```
+
+Mock the SDK, never the live Gemini API, in unit tests.
+
+---
+
 ## What's next
 
 | Phase | What it adds |
 |-------|----------------|
-| **6 — RAG** | Context builder from reranked chunks + graph facts → LLM answer with citations |
 | **7 — Evaluation** | Answer verification, a labelled set, metrics (nDCG, recall@k, faithfulness), monitoring |
 | **8 — Hardening** | Redis caching, timeouts/retries, CI/CD, ingestion/search benchmarks |
 
 Immediate follow-ups on the current stack:
 
-1. Feed related entities back into BM25 / vector queries when intent is `multi-hop` or `comparison`.
-2. Replace SVO heuristics with a stronger relation extractor once noise is measured.
-3. Add `websearch_to_tsquery` so users can type natural queries instead of AND-joined tokens.
+1. Cap `build_context` by token count so Gemini cannot be overflowed.
+2. Feed related entities back into BM25 / vector queries when intent is `multi-hop` or `comparison`.
+3. Replace SVO heuristics with a stronger relation extractor once noise is measured.
+4. Add `websearch_to_tsquery` so users can type natural queries instead of AND-joined tokens.
+5. Parse citation markers from the model output instead of returning raw chunks as `citations`.
 
 ---
 
 ## Lessons and pitfalls
 
-These came up while building Phases 0–5 and are worth not repeating.
+These came up while building Phases 0–6 and are worth not repeating.
 
 | Area | What happened | What we do now |
 |------|----------------|----------------|
@@ -884,11 +1373,16 @@ These came up while building Phases 0–5 and are worth not repeating.
 | `Path.absolute` | It's a method | Call `file_path.resolve()` |
 | Schema evolution | `create_all` never drops columns | `drop_all` / recreate while data is still sample-only; Alembic later |
 | File encoding | Not every `.txt` is UTF-8 | UTF-8 first, latin-1 + `errors="ignore"` fallback |
-| Model downloads | MiniLM ~90 MB, cross-encoder ~400 MB, first run needs network | Load once, lazy-load the reranker |
 | `tsquery` syntax | Raw user text can be invalid | Join on `&` for now; move to `websearch_to_tsquery` |
 | Cross-encoder cost | 100 pairs on CPU is slow | Cap fused candidates (~50) before rerank |
 | Relation extraction | SVO patterns miss prepositional and implicit relations | Treat graph edges as a bonus signal, not ground truth |
 | Entity identity | Same concept, different surface forms | Unique `name` plus a future normalizer |
+| Vector bind | Python list is not a pgvector literal | Bind `'[...]'` and `CAST(:query_vec AS vector)` |
+| Variable shadowing | `chunk` was both the text and the ORM row | `chunk_text` vs `chunk_obj`; flush before using `.id` |
+| Gemini model ids | `embedding-001` and `gemini-1.5-flash` are retired | `gemini-embedding-001` (768-d) and `gemini-3.5-flash` |
+| JSONB default | `default=True` on a JSON column | `default=dict` |
+| Unused module | `context_builder.py` called tiktoken with `""` | Deleted; context lives in `rag.py` |
+| API key | RAG cannot run without it | `GEMINI_API_KEY` in `.env`, never in git |
 
 ---
 
@@ -897,13 +1391,16 @@ These came up while building Phases 0–5 and are worth not repeating.
 ```
 query
   │
-  ├─► analyze_query()          intent, entities, tokens
+  ├─► analyze_query()                    intent, entities, tokens
   │
-  ├─► bm25_search (top 50)  ─┐
-  │                           ├─► RRF fusion ─► cross-encoder rerank ─► results
-  └─► vector_search (top 50)─┘
-                                              │
-graph neighbours (on demand via /graph)  ─────┘  not yet mixed into ranking
+  ├─► bm25_search (top 50)            ─┐
+  │                                    ├─► RRF ─► BGE rerank ─► build_context
+  └─► vector_search (Gemini 768-d)    ─┘                         │
+                                                                 ▼
+graph neighbours (on demand via /graph)                    Gemini Flash
+  not yet mixed into ranking                                     │
+                                                                 ▼
+                                                         answer + citations
 ```
 
-That is the system as of Phase 5: ingest locally, retrieve with two complementary indexes, rerank with a cross-encoder, and grow a knowledge graph beside it.
+That is the system as of Phase 6: Gemini embeddings in Postgres, hybrid retrieval, BGE rerank, and a Flash-generated answer grounded in the retrieved chunks. Evaluation and production hardening are next.
