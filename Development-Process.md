@@ -1,5 +1,3 @@
-# Development Process
-
 This page is a development log for **Open Knowledge Search**: why each piece exists, what was built in each phase, and the decisions that shaped the codebase.
 
 The work so far covers **Phases 0–8** — from an empty repo to hybrid retrieval, a BGE reranker, a knowledge graph, Gemini RAG with citations and a grounding check, an evaluation harness, request monitoring, a Streamlit demo, and a full Docker Compose stack. CI/CD and load testing are still open.
