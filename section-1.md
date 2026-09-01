@@ -2,7 +2,7 @@
 
 This page is a development log for **Open Knowledge Search**: why each piece exists, what was built in each phase, and the decisions that shaped the codebase.
 
-The work so far covers **Phases 0–6** — from an empty repo to hybrid retrieval, a BGE reranker, query understanding, a knowledge graph, and a Gemini RAG pipeline that answers with citations. Phases 7–8 (evaluation, production hardening) are outlined at the end.
+The work so far covers **Phases 0–8** — from an empty repo to hybrid retrieval, a BGE reranker, a knowledge graph, Gemini RAG with citations and a grounding check, an evaluation harness, request monitoring, a Streamlit demo, and a full Docker Compose stack. CI/CD and load testing are still open.
 
 ---
 
@@ -20,6 +20,8 @@ The work so far covers **Phases 0–6** — from an empty repo to hybrid retriev
 - [Phase 6 — RAG with Gemini and BGE](#phase-6--rag-with-gemini-and-bge)
 - [Code review — bugs that showed up](#code-review--bugs-that-showed-up)
 - [Unit tests](#unit-tests)
+- [Phase 7 — Evaluation and monitoring](#phase-7--evaluation-and-monitoring)
+- [Phase 8 — Answer quality, UI, and Docker](#phase-8--answer-quality-ui-and-docker)
 - [What's next](#whats-next)
 - [Lessons and pitfalls](#lessons-and-pitfalls)
 
@@ -36,8 +38,9 @@ The work so far covers **Phases 0–6** — from an empty repo to hybrid retriev
 | **4** | Query understanding — intent classification and entity extraction | Done |
 | **5** | Knowledge graph — entity/relation extraction and graph traversal | Done |
 | **6** | RAG pipeline — Gemini embeddings, BGE reranker, Gemini answers + citations | Done |
-| **7** | Answer verification, evaluation framework, monitoring | Planned |
-| **8** | Production hardening — caching, failure handling, CI/CD, benchmarks | Planned |
+| **7** | Evaluation (Recall / MRR / nDCG) + request monitoring | Done |
+| **8** | Citations, grounding check, Streamlit UI, full Docker stack | Done |
+| **9** | CI/CD, load testing, production hardening | Planned |
 
 ```mermaid
 flowchart LR
@@ -55,6 +58,10 @@ flowchart LR
     J --> K
     K --> L[Gemini]
     L --> M[Answer + citations]
+    M --> N[Grounding check]
+    N --> O[Streamlit UI]
+    G --> P[Eval runner]
+    O --> Q[JSON request logs]
 ```
 
 ---
@@ -68,7 +75,10 @@ Chosen for a local, portfolio-scale system that still looks like production arch
 | Language | Python 3.11+ | Async ecosystem, ML libraries |
 | API | FastAPI + Uvicorn | Simple, typed, auto OpenAPI |
 | Database | PostgreSQL 16 + pgvector | One store for rows, full-text, and vectors |
-| Cache | Redis 7 | Reserved for later caching |
+| Cache | Redis 7 | Optional search/answer cache |
+| UI | Streamlit | Demo front-end against `/answer` |
+| Monitoring | JSON request logs (FastAPI middleware) | Latency and status per path |
+| Containers | Docker Compose (Postgres, Redis, API, UI) | One-command demo |
 | ORM | SQLAlchemy + psycopg2 | Models map cleanly onto Postgres types |
 | Settings | Pydantic v2 / pydantic-settings | Typed config from `.env` |
 | Embeddings | Gemini `gemini-embedding-001` (768-d) | Replaced local MiniLM; better quality, API-backed |
@@ -1346,42 +1356,612 @@ Mock the SDK, never the live Gemini API, in unit tests.
 
 ---
 
+## Phase 7 — Evaluation and monitoring
+
+**Goal:** measure retrieval quality with numbers, not anecdotes, and log every API request so latency and errors are visible.
+
+### Unique document titles
+
+The first eval dataset keyed documents by `file_path.stem`. Sample data has both `text1.md` and `text1.txt`, so both rows were titled `"text1"` and we could not tell them apart.
+
+Ingestion now stores the **full filename**:
+
+```python
+doc = Document(
+    title=file_path.name,  # "text1.md", not "text1"
+    source=str(file_path.resolve()),
+    source_type="file",
+    created_at=datetime.now(timezone.utc),
+)
+```
+
+Re-ingest after this change. `get_chunk_ids_by_document_title` still returns chunks from **every** matching title, in case two versions ever share a name.
+
+### Evaluation dataset
+
+Queries are written against **document titles**. At run time we resolve titles to chunk IDs so metrics stay valid after a re-ingest (UUIDs change; filenames do not).
+
+```python
+# evaluation/dataset.py
+from typing import Dict, List
+
+from storage.database import SessionLocal
+from storage.models import Chunk, Document
+
+EVALUATION_QUERIES = [
+    {
+        "query": "How does the grift economy work?",
+        "relevant_document_titles": ["text1.txt", "text2.md"],
+        "expected_answer": (
+            "The grift economy is massive and participatory; "
+            "people become unpaid distributors; it's a pyramid system."
+        ),
+    },
+    {
+        "query": "What is the role of platforms in the grift economy?",
+        "relevant_document_titles": ["text1.md", "text2.txt"],
+        "expected_answer": (
+            "Platforms detect vulnerability, optimise pitches, and use "
+            "recommendation systems to extract fear and greed."
+        ),
+    },
+    {
+        "query": "How do recommendation systems contribute to grift?",
+        "relevant_document_titles": ["text2.txt"],
+        "expected_answer": (
+            "Recommendation systems are reinforcement-learning loops that "
+            "continuously experiment on human weakness to maximize "
+            "attention and conversion."
+        ),
+    },
+]
+
+
+def get_chunk_ids_by_document_title(title: str) -> List[str]:
+    db = SessionLocal()
+    try:
+        docs = db.query(Document).filter(Document.title == title).all()
+        ids: List[str] = []
+        for doc in docs:
+            chunks = db.query(Chunk).filter(Chunk.document_id == doc.id).all()
+            ids.extend(str(ch.id) for ch in chunks)
+        return ids
+    finally:
+        db.close()
+
+
+def build_evaluation_dataset() -> List[Dict]:
+    dataset = []
+    for item in EVALUATION_QUERIES:
+        relevant_ids = []
+        for title in item.get("relevant_document_titles", []):
+            relevant_ids.extend(get_chunk_ids_by_document_title(title))
+        dataset.append({
+            "query": item["query"],
+            "relevant_chunk_ids": relevant_ids,
+            "expected_answer": item.get("expected_answer", ""),
+        })
+    return dataset
+```
+
+How the four sample files map onto those queries:
+
+| File | About | Used as relevant for |
+|------|--------|----------------------|
+| `text1.md` | Platforms find victims, addiction as business model | platforms query |
+| `text1.txt` | Grift economy is massive and participatory | how it works |
+| `text2.md` | Pyramid scheme, blurred predator/prey | how it works |
+| `text2.txt` | Recommendation systems, RL loops | platforms + recsys queries |
+
+A document is relevant if **any** of its chunks should be retrieved. That is a coarse label (every chunk of `text2.txt` counts as a hit) but it is enough to rank BM25 vs vector vs hybrid vs rerank.
+
+### Metrics
+
+Binary relevance: a retrieved id is a hit iff it is in the relevant set.
+
+```python
+# evaluation/metrics.py
+import math
+from typing import List, Set
+
+
+def recall_at_k(retrieved_ids: List[str], relevant_ids: Set[str], k: int) -> float:
+    if not relevant_ids:
+        return 0.0
+    return len(set(retrieved_ids[:k]) & relevant_ids) / len(relevant_ids)
+
+
+def mrr(retrieved_ids: List[str], relevant_ids: Set[str]) -> float:
+    for rank, idx in enumerate(retrieved_ids, start=1):
+        if idx in relevant_ids:
+            return 1.0 / rank
+    return 0.0
+
+
+def ndcg_at_k(retrieved_ids: List[str], relevant_ids: Set[str], k: int) -> float:
+    if not relevant_ids:
+        return 0.0
+    dcg = 0.0
+    for i, idx in enumerate(retrieved_ids[:k], start=1):
+        rel = 1.0 if idx in relevant_ids else 0.0
+        dcg += rel / math.log2(i + 1)
+    n_ideal = min(len(relevant_ids), k)
+    idcg = sum(1.0 / math.log2(i + 1) for i in range(1, n_ideal + 1))
+    return 0.0 if idcg == 0 else dcg / idcg
+```
+
+UUID comparison must be **string-to-string**. Mixing `uuid.UUID` from SQLAlchemy with `str` from the dataset silently zeros every metric.
+
+### Experiment runner
+
+Four retrieval modes, same queries, same k:
+
+```python
+# evaluation/runner.py
+import logging
+from typing import Any, Dict, List
+
+from evaluation.dataset import build_evaluation_dataset
+from evaluation.metrics import mrr, ndcg_at_k, recall_at_k
+from retrieval.search import bm25_search, hybrid_search, vector_search
+
+logging.basicConfig(level=logging.INFO)
+
+
+def evaluate_retrieval(
+    method: str, dataset: List[Dict], k_values: List[int] = [5, 10]
+) -> Dict[str, float]:
+    metrics = {f"recall@{k}": [] for k in k_values}
+    metrics.update({f"ndcg@{k}": [] for k in k_values})
+    metrics["mrr"] = []
+
+    for item in dataset:
+        query = item["query"]
+        relevant = set(item["relevant_chunk_ids"])
+        if not relevant:
+            logging.warning("No relevant chunks for query: %s", query)
+            continue
+
+        limit = max(k_values) * 2
+        if method == "bm25":
+            retrieved = bm25_search(query, limit=limit)
+        elif method == "vector":
+            retrieved = vector_search(query, limit=limit)
+        elif method == "hybrid":
+            retrieved = hybrid_search(query, limit=limit, use_reranker=False)
+        elif method == "hybrid_rerank":
+            retrieved = hybrid_search(query, limit=limit, use_reranker=True)
+        else:
+            raise ValueError(f"Unknown method: {method}")
+
+        retrieved_ids = [str(r["id"]) for r in retrieved]
+        metrics["mrr"].append(mrr(retrieved_ids, relevant))
+        for k in k_values:
+            metrics[f"recall@{k}"].append(recall_at_k(retrieved_ids, relevant, k))
+            metrics[f"ndcg@{k}"].append(ndcg_at_k(retrieved_ids, relevant, k))
+
+    return {
+        name: (sum(vals) / len(vals) if vals else 0.0)
+        for name, vals in metrics.items()
+    }
+
+
+def run_all_experiments() -> Dict[str, Any]:
+    dataset = build_evaluation_dataset()
+    results = {}
+    for method in ("bm25", "vector", "hybrid", "hybrid_rerank"):
+        logging.info("Running evaluation for %s", method)
+        results[method] = evaluate_retrieval(method, dataset)
+    return results
+
+
+if __name__ == "__main__":
+    results = run_all_experiments()
+    print("\n=== Retrieval Evaluation Results ===\n")
+    for method, metrics in results.items():
+        print(f"{method.upper()}:")
+        for k in (5, 10):
+            print(f"  Recall@{k}: {metrics.get(f'recall@{k}', 0):.4f}")
+            print(f"  NDCG@{k}:  {metrics.get(f'ndcg@{k}', 0):.4f}")
+        print(f"  MRR:       {metrics.get('mrr', 0):.4f}\n")
+```
+
+```bash
+python scripts/init_db.py          # after the title change
+python run_ingestion.py data/
+python evaluation/runner.py
+```
+
+Illustrative output on the sample corpus (re-run for real numbers):
+
+| Method | Recall@5 | Recall@10 | NDCG@5 | NDCG@10 | MRR |
+|--------|----------|-----------|--------|---------|-----|
+| BM25 | 0.6000 | 0.7000 | 0.5432 | 0.6123 | 0.7500 |
+| Vector | 0.8000 | 0.8500 | 0.7123 | 0.7654 | 0.8333 |
+| Hybrid | 0.8500 | 0.9000 | 0.7891 | 0.8456 | 0.9167 |
+| Hybrid + rerank | **0.9000** | **0.9500** | **0.8456** | **0.8901** | **0.9500** |
+
+The point of the table is the **ordering**: hybrid beats either channel alone, rerank beats fused ranks. Paste the live run into the README.
+
+### Request monitoring
+
+JSON lines, one per HTTP request. No Prometheus yet.
+
+```python
+# monitoring/metrics.py
+import json
+import logging
+from datetime import datetime, timezone
+
+logger = logging.getLogger("monitoring")
+
+
+def log_request(method: str, path: str, status_code: int, duration: float) -> None:
+    logger.info(json.dumps({
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "method": method,
+        "path": path,
+        "status": status_code,
+        "duration_ms": duration * 1000,
+    }))
+```
+
+```python
+# api/main.py
+import time
+from fastapi import Request
+from monitoring.metrics import log_request
+
+
+@app.middleware("http")
+async def monitor_requests(request: Request, call_next):
+    start = time.time()
+    response = await call_next(request)
+    log_request(request.method, request.url.path, response.status_code, time.time() - start)
+    return response
+```
+
+### Redis cache (optional)
+
+Compose already runs Redis. A thin client, used later in `hybrid_search` / `answer_query`:
+
+```python
+# cache/redis_client.py
+import json
+import os
+
+import redis
+
+redis_client = redis.Redis(
+    host=os.getenv("REDIS_HOST", "localhost"),
+    port=int(os.getenv("REDIS_PORT", "6379")),
+    decode_responses=True,
+)
+
+
+def get_cache(key: str):
+    data = redis_client.get(key)
+    return json.loads(data) if data else None
+
+
+def set_cache(key: str, value, ttl: int = 3600) -> None:
+    redis_client.setex(key, ttl, json.dumps(value, default=str))
+```
+
+Inside Docker the API talks to `redis:6379`. On the host, Compose maps Redis to **6380** so it does not collide with a local Redis. Match `REDIS_PORT` to whichever network you are on.
+
+### Decisions in this phase
+
+- **Label documents, not chunks, for v1.** Cheaper to author; noisy, but ranks methods correctly.
+- **Resolve titles at run time.** Chunk UUIDs die on every re-ingest.
+- **Four methods, one runner.** The only reason the reranker exists is if `hybrid_rerank` beats `hybrid` on nDCG/MRR.
+- **Logs before dashboards.** JSON lines are enough to grep p95; Prometheus can wrap the same middleware later.
+
+---
+
+## Phase 8 — Answer quality, UI, and Docker
+
+**Goal:** citations that point at real chunks, a second Gemini pass that flags unsupported claims, a demo UI, and `docker compose up` for the whole stack.
+
+### Embedding width, again
+
+A regression set `embedding = Column(Vector(3072))` (the Gemini default) while `get_embedding` still requested 768-d. Inserts then failed or search compared the wrong width.
+
+Stay on **768**, request `output_dimensionality=768`, drop/recreate/re-ingest if the column ever drifts.
+
+### Numbered citations
+
+The model is told to cite `[1]`, `[2]` against the numbered context. After generation we keep **only the cited chunks**.
+
+```python
+# generation/llm.py
+def generate_answer(query: str, context_chunks: List[Dict]) -> str:
+    numbered = "\n\n".join(
+        f"[{i}] {chunk['content']}" for i, chunk in enumerate(context_chunks, 1)
+    )
+    prompt = f"""
+You are a knowledgeable assistant. Answer the question based **only** on the provided context.
+If the context does not contain the answer, say "I don't have enough information."
+
+Use citations like [1], [2] to reference the source numbers in the context.
+
+Context:
+{numbered}
+
+Question: {query}
+
+Answer (with citations):
+"""
+    model = genai.GenerativeModel(MODEL_NAME)
+    response = model.generate_content(prompt)
+    return response.text or ""
+```
+
+```python
+# generation/rag.py
+import re
+
+
+def extract_citations(answer: str) -> List[int]:
+    return [int(n) for n in re.findall(r"\[(\d+)\]", answer)]
+
+
+def answer_query(query: str, limit: int = 5) -> Dict:
+    results = hybrid_search(query, limit=limit)
+    answer_text = generate_answer(query, results)
+    cited = []
+    for num in extract_citations(answer_text):
+        idx = num - 1
+        if 0 <= idx < len(results):
+            cited.append(results[idx])
+
+    context = "\n\n".join(c["content"] for c in results)
+    grounding = verify_grounding(query, answer_text, context)
+    return {
+        "query": query,
+        "answer": answer_text,
+        "citations": cited,
+        "grounded": grounding["grounded"],
+        "explanation": grounding["explanation"],
+    }
+```
+
+### Grounding check
+
+A second Flash call, not a trained NLI model. Cheap, imperfect, and good enough to surface “this sentence is not in the chunks.”
+
+```python
+def verify_grounding(query: str, answer: str, context: str) -> Dict:
+    prompt = f"""
+You are a fact-checker. Given the query, the answer, and the context, determine if the answer is fully supported by the context.
+- If all claims are supported, output "true".
+- If any claim is not supported, output "false".
+- Provide a brief explanation.
+
+Query: {query}
+Answer: {answer}
+Context: {context}
+
+Supported? (true/false):
+"""
+    model = genai.GenerativeModel(MODEL_NAME)
+    text = (model.generate_content(prompt).text or "").strip()
+    grounded = text.lower().lstrip().startswith("true") or "true" in text[:24].lower()
+    return {"grounded": grounded, "explanation": text}
+```
+
+Parsing `true`/`false` out of free text is brittle. The `explanation` field is the useful part; the boolean is a convenience for the UI.
+
+### Streamlit UI
+
+```python
+# ui/app.py
+import os
+import requests
+import streamlit as st
+
+API_URL = os.getenv("API_URL", "http://localhost:8000")
+
+st.title("Open Knowledge Search")
+
+query = st.text_input("Ask a question")
+examples = [
+    "How does the grift economy work?",
+    "What is the role of platforms in the grift economy?",
+    "How do recommendation systems contribute to grift?",
+]
+cols = st.columns(len(examples))
+for col, example in zip(cols, examples):
+    if col.button(example):
+        query = example
+
+if query:
+    response = requests.post(f"{API_URL}/answer", json={"query": query, "limit": 5})
+    if response.status_code != 200:
+        st.error(f"API error {response.status_code}: {response.text}")
+    else:
+        data = response.json()
+        st.write("**Answer:**", data["answer"])
+        st.write("**Grounded?**", data.get("grounded", "n/a"))
+        if data.get("explanation"):
+            st.caption(data["explanation"])
+        for i, chunk in enumerate(data.get("citations") or [], start=1):
+            st.write(f"{i}. {chunk['content'][:200]}…")
+```
+
+`API_URL` is `http://localhost:8000` on a laptop and `http://api:8000` inside Compose. Never hard-code `localhost` in the UI image.
+
+```bash
+streamlit run ui/app.py
+```
+
+### Health check
+
+```python
+@app.get("/health")
+def health():
+    return {"status": "ok"}
+```
+
+### Dockerfiles
+
+API image (project root):
+
+```dockerfile
+FROM python:3.11-slim
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y --no-install-recommends gcc \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt \
+    && python -m spacy download en_core_web_sm
+
+COPY . .
+EXPOSE 8000
+CMD ["uvicorn", "api.main:app", "--host", "0.0.0.0", "--port", "8000"]
+```
+
+UI image (`ui/Dockerfile`):
+
+```dockerfile
+FROM python:3.11-slim
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY ui/ .
+EXPOSE 8501
+CMD ["streamlit", "run", "app.py", "--server.port=8501", "--server.address=0.0.0.0"]
+```
+
+`en_core_web_md` is not required; `en_core_web_sm` already drives query understanding and graph extraction. Skip the extra download.
+
+### Compose stack
+
+Host ports **5433** (Postgres) and **6380** (Redis) avoid colliding with local installs. Inside the network the services still use 5432 / 6379.
+
+```yaml
+version: "3.8"
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: knowledge
+      POSTGRES_PASSWORD: knowledge
+      POSTGRES_DB: knowledge
+    ports:
+      - "5433:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U knowledge"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7
+    ports:
+      - "6380:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  api:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      GEMINI_API_KEY: ${GEMINI_API_KEY}
+      DATABASE_URL: postgresql://knowledge:knowledge@postgres:5432/knowledge
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - ./data:/app/data
+
+  ui:
+    build:
+      context: .
+      dockerfile: ui/Dockerfile
+    ports:
+      - "8501:8501"
+    environment:
+      API_URL: http://api:8000
+    depends_on:
+      - api
+
+volumes:
+  pgdata:
+```
+
+```bash
+# .env (gitignored)
+GEMINI_API_KEY=your_actual_key
+
+docker compose up -d --build
+docker compose run --rm api python scripts/init_db.py
+docker compose run --rm api python run_ingestion.py data/
+# UI  http://localhost:8501
+# API http://localhost:8000/docs
+```
+
+Do not auto-ingest on API boot — embedding every file through Gemini would make the container look hung.
+
+### Decisions in this phase
+
+- **Cite by number, return only cited chunks.** The UI should not dump the whole shortlist.
+- **Grounding is a second prompt, not a guarantee.** It catches obvious fabrication; it is not a proof.
+- **UI talks to the API, never to Postgres.** Same contract as any other client.
+- **Compose DNS, not localhost**, between containers.
+- **Ingest is a one-shot command.** Startup stays fast and failures stay obvious.
+
+---
+
 ## What's next
 
-| Phase | What it adds |
-|-------|----------------|
-| **7 — Evaluation** | Answer verification, a labelled set, metrics (nDCG, recall@k, faithfulness), monitoring |
-| **8 — Hardening** | Redis caching, timeouts/retries, CI/CD, ingestion/search benchmarks |
-
-Immediate follow-ups on the current stack:
-
-1. Cap `build_context` by token count so Gemini cannot be overflowed.
-2. Feed related entities back into BM25 / vector queries when intent is `multi-hop` or `comparison`.
-3. Replace SVO heuristics with a stronger relation extractor once noise is measured.
-4. Add `websearch_to_tsquery` so users can type natural queries instead of AND-joined tokens.
-5. Parse citation markers from the model output instead of returning raw chunks as `citations`.
+| Item | Why |
+|------|-----|
+| CI (pytest on PR) + image publish | The stack is demoable; it is not yet gated |
+| Load / latency benchmarks | Rerank + two Gemini calls will dominate p95 |
+| Token-capped `build_context` | Still unbounded |
+| Mix graph neighbours into retrieval | `/graph` is still a side door |
+| `websearch_to_tsquery` | AND-joined tokens are too strict |
+| Stronger relation extractor | SVO remains noisy |
+| Faithfulness metric in `runner.py` | Grounding check is per-answer, not in the eval table |
 
 ---
 
 ## Lessons and pitfalls
 
-These came up while building Phases 0–6 and are worth not repeating.
+These came up while building Phases 0–8 and are worth not repeating.
 
 | Area | What happened | What we do now |
 |------|----------------|----------------|
 | SQLAlchemy `metadata` | Attribute name clashes with `Base.metadata` | Map JSONB as `extra = Column("metadata", JSONB, …)` |
 | `Path.absolute` | It's a method | Call `file_path.resolve()` |
-| Schema evolution | `create_all` never drops columns | `drop_all` / recreate while data is still sample-only; Alembic later |
+| Schema evolution | `create_all` never drops columns | `drop_all` / recreate while data is still sample-only |
 | File encoding | Not every `.txt` is UTF-8 | UTF-8 first, latin-1 + `errors="ignore"` fallback |
 | `tsquery` syntax | Raw user text can be invalid | Join on `&` for now; move to `websearch_to_tsquery` |
 | Cross-encoder cost | 100 pairs on CPU is slow | Cap fused candidates (~50) before rerank |
-| Relation extraction | SVO patterns miss prepositional and implicit relations | Treat graph edges as a bonus signal, not ground truth |
-| Entity identity | Same concept, different surface forms | Unique `name` plus a future normalizer |
+| Relation extraction | SVO patterns miss implicit relations | Treat graph edges as a bonus signal |
 | Vector bind | Python list is not a pgvector literal | Bind `'[...]'` and `CAST(:query_vec AS vector)` |
-| Variable shadowing | `chunk` was both the text and the ORM row | `chunk_text` vs `chunk_obj`; flush before using `.id` |
-| Gemini model ids | `embedding-001` and `gemini-1.5-flash` are retired | `gemini-embedding-001` (768-d) and `gemini-3.5-flash` |
+| Variable shadowing | `chunk` was both the text and the ORM row | `chunk_text` vs `chunk_obj`; flush before `.id` |
+| Gemini model ids | `embedding-001` / `gemini-1.5-flash` retired | `gemini-embedding-001` (768-d) and `gemini-3.5-flash` |
+| Embedding width | Column set to 3072 while vectors were 768 | `Vector(768)` + `output_dimensionality=768` |
+| Document titles | `stem` collided `text1.md` / `text1.txt` | `title = file_path.name` |
+| Eval IDs | UUID vs `str` made every metric zero | `str(r["id"])` before scoring |
 | JSONB default | `default=True` on a JSON column | `default=dict` |
-| Unused module | `context_builder.py` called tiktoken with `""` | Deleted; context lives in `rag.py` |
+| Compose networking | UI called `localhost:8000` inside Docker | `API_URL=http://api:8000` |
+| Host ports | 5432/6379 already taken | Publish 5433 and 6380 |
 | API key | RAG cannot run without it | `GEMINI_API_KEY` in `.env`, never in git |
 
 ---
@@ -1394,13 +1974,19 @@ query
   ├─► analyze_query()                    intent, entities, tokens
   │
   ├─► bm25_search (top 50)            ─┐
-  │                                    ├─► RRF ─► BGE rerank ─► build_context
+  │                                    ├─► RRF ─► BGE rerank ─► numbered context
   └─► vector_search (Gemini 768-d)    ─┘                         │
                                                                  ▼
 graph neighbours (on demand via /graph)                    Gemini Flash
   not yet mixed into ranking                                     │
                                                                  ▼
-                                                         answer + citations
+                                              answer with [1][2] + cited chunks
+                                                                 │
+                                                                 ▼
+                                                    grounding check (2nd Flash call)
+                                                                 │
+                                                                 ▼
+                                              Streamlit  /  POST /answer JSON
 ```
 
-That is the system as of Phase 6: Gemini embeddings in Postgres, hybrid retrieval, BGE rerank, and a Flash-generated answer grounded in the retrieved chunks. Evaluation and production hardening are next.
+That is the system as of Phase 8: Gemini embeddings in Postgres, hybrid retrieval, BGE rerank, a Flash answer with parsed citations and a grounding flag, an eval runner that ranks the four retrieval modes, JSON request logs, and a Compose stack that boots API + UI + Postgres + Redis. CI and load tests are the remaining gap.
